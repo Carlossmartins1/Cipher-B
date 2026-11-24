@@ -10,6 +10,13 @@ walk-forward rolling) y simulación de Montecarlo.
 
 ## Arranque
 
+### Rápido (macOS)
+
+Doble clic en **`Iniciar_Cipher_B.command`**: arranca backend y frontend en segundo plano (creando el
+`.venv` e instalando dependencias la primera vez) y abre <http://localhost:3000>. Logs en `logs/`.
+
+Para detenerlo: doble clic en **`Detener_Cipher_B.command`** (libera los puertos 8000 y 3000).
+
 ### Backend (puerto 8000)
 
 ```bash
