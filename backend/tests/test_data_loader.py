@@ -2,7 +2,15 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from services.data_loader import DataLoader, drop_unclosed, resample_ohlcv, sanitize
+from services.data_loader import (
+    FAILURE_TTL,
+    MAX_FAILURES,
+    DataError,
+    DataLoader,
+    drop_unclosed,
+    resample_ohlcv,
+    sanitize,
+)
 
 
 def synthetic_1h(start="2024-01-01", periods=48):
@@ -115,6 +123,70 @@ def test_date_range_filter(tmp_path):
                         clock=lambda: full.index[-1] + pd.Timedelta(hours=1))
     df, _ = loader.load("BTC/USDT", "1h", start=full.index[10], end=full.index[20])
     assert df.index[0] == full.index[10] and df.index[-1] == full.index[20]
+
+
+class FallbackFetcher(FakeFetcher):
+    """Binance no lista el par: responde siempre el exchange de respaldo."""
+
+    def __call__(self, rs, tf, since, until):
+        self.calls.append((since, until))
+        self.exchanges = getattr(self, "exchanges", []) + [(rs.exchange_id, rs.fallback_exchange_id)]
+        df = self.full[(self.full.index >= since) & (self.full.index < until)]
+        return df.copy(), f"ccxt:{rs.fallback_exchange_id or rs.exchange_id}"
+
+
+def test_fallback_exchange_data_cached_under_its_own_name(tmp_path):
+    full = synthetic_1h(periods=200)
+    fetcher = FallbackFetcher(full)
+    clock = {"now": full.index[99] + pd.Timedelta(hours=1)}
+    loader = DataLoader(cache_dir=tmp_path, fetchers={"ccxt": fetcher}, clock=lambda: clock["now"])
+    _, cov = loader.load("OKX:SOLUSDT", "1h", start=full.index[0])
+    assert cov.source == "ccxt:okx"
+    assert (tmp_path / "ccxt" / "ccxt_okx_SOL_USDT_1h.parquet").exists()
+    assert not (tmp_path / "ccxt" / "ccxt_binance_SOL_USDT_1h.parquet").exists()
+
+    # La actualización reutiliza la caché de OKX y pide velas solo a OKX
+    clock["now"] = full.index[149] + pd.Timedelta(hours=1)
+    df, _ = loader.load("OKX:SOLUSDT", "1h", start=full.index[0])
+    assert len(df) == 150 and fetcher.exchanges[-1] == ("okx", None)
+
+
+def test_failed_download_is_remembered_for_a_while(tmp_path):
+    calls = []
+
+    def failing(rs, tf, since, until):
+        calls.append(rs.provider_symbol)
+        raise DataError(f"{rs.provider_symbol} no existe en binance")
+
+    clock = {"now": pd.Timestamp("2024-06-01", tz="UTC")}
+    loader = DataLoader(cache_dir=tmp_path, fetchers={"ccxt": failing}, clock=lambda: clock["now"])
+    for _ in range(3):
+        with pytest.raises(DataError, match="no existe"):
+            loader.load("BINANCE:FAKECOINUSDT", "1h")
+    assert len(calls) == 1
+
+    clock["now"] += FAILURE_TTL
+    with pytest.raises(DataError):
+        loader.load("BINANCE:FAKECOINUSDT", "1h")
+    assert len(calls) == 2
+
+
+def test_empty_download_is_remembered(tmp_path):
+    fetcher = FakeFetcher(synthetic_1h(periods=0))
+    loader = DataLoader(cache_dir=tmp_path, fetchers={"yfinance": fetcher},
+                        clock=lambda: pd.Timestamp("2024-06-01", tz="UTC"))
+    for _ in range(2):
+        with pytest.raises(DataError, match="Sin datos"):
+            loader.load("NASDAQ:NOEXISTE", "1d")
+    assert len(fetcher.calls) == 1
+
+
+def test_failure_memory_is_bounded(tmp_path):
+    loader = DataLoader(cache_dir=tmp_path, fetchers={})
+    now = pd.Timestamp("2024-06-01", tz="UTC")
+    for i in range(MAX_FAILURES + 50):
+        loader._remember_failure(f"k{i}", now, "x")
+    assert len(loader._failures) == MAX_FAILURES and loader._recent_failure("k0", now) is None
 
 
 @pytest.mark.network

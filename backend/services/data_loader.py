@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -223,21 +224,67 @@ def resample_ohlcv(df_1h: pd.DataFrame, tf: str, now: pd.Timestamp | None = None
 # Cargador con caché
 # ---------------------------------------------------------------------------------------------
 
+N_LOCKS = 64
+FAILURE_TTL = pd.Timedelta(minutes=10)
+MAX_FAILURES = 512
+
+
 class DataLoader:
     def __init__(self, cache_dir: Path = DATA_CACHE_DIR, fetchers: dict[str, Fetcher] | None = None,
                  clock: Callable[[], pd.Timestamp] = _utcnow):
         self.cache_dir = Path(cache_dir)
         self.fetchers = fetchers or DEFAULT_FETCHERS
         self.clock = clock
-        self._locks: dict[str, threading.Lock] = {}
-        self._locks_guard = threading.Lock()
+        # Pool fijo de locks (por hash de la ruta): la memoria no crece con cada ticker pedido.
+        self._locks = [threading.Lock() for _ in range(N_LOCKS)]
+        # Descargas sin datos recientes: {ruta: (cuándo, mensaje)}. Evita repetir la petición.
+        self._failures: OrderedDict[str, tuple[pd.Timestamp, str]] = OrderedDict()
+        self._failures_guard = threading.Lock()
 
     def _lock(self, key: str) -> threading.Lock:
-        with self._locks_guard:
-            return self._locks.setdefault(key, threading.Lock())
+        return self._locks[hash(key) % N_LOCKS]
+
+    def _recent_failure(self, key: str, now: pd.Timestamp) -> str | None:
+        with self._failures_guard:
+            hit = self._failures.get(key)
+            if hit is None:
+                return None
+            if now - hit[0] >= FAILURE_TTL:
+                del self._failures[key]
+                return None
+            return hit[1]
+
+    def _remember_failure(self, key: str, now: pd.Timestamp, message: str) -> None:
+        with self._failures_guard:
+            self._failures[key] = (now, message)
+            self._failures.move_to_end(key)
+            while len(self._failures) > MAX_FAILURES:
+                self._failures.popitem(last=False)
 
     def cache_path(self, rs: ResolvedSymbol, tf: str) -> Path:
         return self.cache_dir / rs.provider / f"{rs.cache_key}_{tf}.parquet"
+
+    def _cached_variant(self, rs: ResolvedSymbol, tf: str) -> ResolvedSymbol:
+        """Símbolo fijado al exchange cuya caché ya existe (Binance primero, luego el de respaldo).
+
+        Así la actualización incremental pide velas al mismo exchange que dio el histórico.
+        """
+        if rs.provider != "ccxt":
+            return rs
+        for ex_id in (rs.exchange_id or "binance", rs.fallback_exchange_id):
+            if ex_id is None:
+                continue
+            pinned = replace(rs, exchange_id=ex_id, fallback_exchange_id=None)
+            if self.cache_path(pinned, tf).exists():
+                return pinned
+        return rs
+
+    @staticmethod
+    def _served_by(rs: ResolvedSymbol, source: str) -> ResolvedSymbol:
+        """Símbolo con el exchange que realmente devolvió los datos (``source`` = ``ccxt:<id>``)."""
+        if rs.provider != "ccxt" or not source.startswith("ccxt:"):
+            return rs
+        return replace(rs, exchange_id=source.split(":", 1)[1], fallback_exchange_id=None)
 
     def _default_start(self, rs: ResolvedSymbol, tf: str, now: pd.Timestamp) -> pd.Timestamp:
         if rs.provider == "ccxt":
@@ -248,18 +295,33 @@ class DataLoader:
 
     def load_native(self, rs: ResolvedSymbol, tf: str, start: pd.Timestamp | None,
                     refresh: bool = True) -> tuple[pd.DataFrame, str]:
-        path = self.cache_path(rs, tf)
+        key = str(self.cache_path(rs, tf))
         now = self.clock()
         step = pd.Timedelta(seconds=TIMEFRAMES[tf])
         fetch = self.fetchers[rs.provider]
-        with self._lock(str(path)):
+        with self._lock(key):
+            rs = self._cached_variant(rs, tf)
+            path = self.cache_path(rs, tf)
             cached = pd.read_parquet(path) if path.exists() else _empty()
             source = cached.attrs.get("source", rs.provider) if not cached.empty else rs.provider
             source = str(source)
             parts = [cached]
             want_start = start or self._default_start(rs, tf, now)
             if cached.empty:
-                fresh, source = fetch(rs, tf, want_start, now)
+                failed = self._recent_failure(key, now)
+                if failed is not None:
+                    raise DataError(failed)
+                try:
+                    fresh, source = fetch(rs, tf, want_start, now)
+                except DataError as e:
+                    self._remember_failure(key, now, str(e))
+                    raise
+                if fresh.empty:
+                    msg = f"Sin datos para {rs.provider_symbol} ({tf}) en {rs.provider}"
+                    self._remember_failure(key, now, msg)
+                    raise DataError(msg)
+                rs = self._served_by(rs, source)
+                path = self.cache_path(rs, tf)
                 parts.append(fresh)
             else:
                 first, last = cached.index[0], cached.index[-1]

@@ -12,3 +12,15 @@ frontend/next-env.d.ts
 .env*
 logs/
 .run/
+**/graphify-out/
+graphify-completo/
+.codegraph/
+.gitnexus/
+GRAFOS/
+# Copias de conflicto de iCloud, configuración local de agentes y material personal
+* 2
+* 2.*
+.claude/
+/AGENTS.md
+Chat Gemini Cipher-B
+Cipher-B_Quant_Lab_Malt.pdf
